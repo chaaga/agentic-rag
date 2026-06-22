@@ -1,5 +1,5 @@
 # ============================================================
-# RAG (Retrieval Augmented Generation) - Tech Talk Demo
+# RAG (Retrieval Augmented Generation) - Simplified version with clear separation of steps: embedding, vector DB, retrieval, and generation. This is a more realistic implementation of RAG where we retrieve relevant information from the knowledge base instead of stuffing everything into the context window.
 # Simplified version 
 # ============================================================
 

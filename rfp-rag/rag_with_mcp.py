@@ -1,15 +1,45 @@
+# ============================================================
+# RAG (Retrieval Augmented Generation) MCP - This is an implementation of RAG using FastMCP to serve the retrieval and reranking as tools. The LLM can call these tools to get relevant information from the knowledge base when answering questions. This allows us to keep the LLM's context window focused on the question and the most relevant information, rather than stuffing in the entire knowledge base.
+# ============================================================
 import pandas as pd
 import chromadb
 from chromadb.utils import embedding_functions
 from sentence_transformers import CrossEncoder
 from mcp.server.fastmcp import FastMCP
+from mcp.server.auth.provider import AccessToken, TokenVerifier
+from mcp.server.auth.settings import AuthSettings
+from dotenv import load_dotenv
 import os
+
+load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
+
 file_path = os.path.join(os.path.dirname(__file__), "data/repository.xlsx")
+
+# Shared-secret Bearer token clients must send to call any tool on this server.
+RFP_MCP_TOKEN = os.environ["RFP_MCP_TOKEN"]
+
+class StaticTokenVerifier(TokenVerifier):
+    """Resource-server-only auth: accepts a single pre-shared token, no OAuth server involved."""
+
+    def __init__(self, token: str):
+        self._token = token
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        if token != self._token:
+            return None
+        return AccessToken(token=token, client_id="rfp-client", scopes=[])
 
 mcp = FastMCP(
     name="rfp_knowledge_base",
     host="0.0.0.0",  # only used for SSE transport (localhost)
     port=8052,  # only used for SSE transport (set this to any port)
+    auth=AuthSettings(
+        # Required by AuthSettings' schema even in RS-only mode; unused here since
+        # we don't run a real authorization server (no auth_server_provider set).
+        issuer_url="http://localhost:8052",
+        resource_server_url=None,
+    ),
+    token_verifier=StaticTokenVerifier(RFP_MCP_TOKEN),
 )
 
 CONFIDENCE_THRESHOLD = 0.15

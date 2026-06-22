@@ -73,8 +73,14 @@ Prompt caching (a.k.a. context caching) lets a provider reuse the model's intern
 
 ### What RAG Is
 
-An LLM only "knows" what was in its training data, which is frozen at training time and doesn't include your private documents. RAG works around this without retraining: at query time, it searches your own documents for the most relevant passages and inserts them into the prompt as context, so the LLM answers based on that text instead of (or in addition to) what it memorized. Pipeline: **embed → vector search → (rerank) → generate**.
-For example, the model can still answer "what is 2 + 2" from its training data, but for "What were our company's Q3 sales figures?" it needs extra context.
+An LLM only "knows" what was in its training data, which is frozen at training time and doesn't include your private documents. If your knowledge base is small (depends on the model safe guess is around 200K tokens), you can just include the entire knowledge base in the prompt that you give the model with no need for RAAG or similar methods. 
+For larger knowledge bases that don't fit within the context window, RAG is the typical soultion. RAG works by preprocessing a knowledge base using the following steps:
+1. Break down the knowledge base (the "corpus" of documents) into smaller chunks of text, usually no more than a few hundred tokens.
+2. Use an embedding model to convert these chunks into vector embeddings that encode meaning.
+3. Store these embeddings in a vector database that allows for searching by semantic similarity.
+
+At tuntime, when a user inputs a query, the vector database is used to find the most relevant chunks based on semantic similarity to the query. Then the most relevant chunks are added to the prompt sent to the generative model.
+
 
 ```
 query ──► embed ──► vector DB (top-k by similarity) ──► [rerank] ──► LLM (context + encoded query) ──► answer
@@ -82,8 +88,8 @@ query ──► embed ──► vector DB (top-k by similarity) ──► [reran
 
 The retrieval side ("R") finds relevant text; the generation side ("G") asks the LLM to answer using only that text. Implemented end-to-end in `rfp-assistant-excel/`.
 
-**Retrieval**
-When a user asks a question (e.g., "What were our company's Q3 sales figures?"), there are multiple ways to retrieve relevant information. This repo retrieves from an embedded vector database, built from the knowledge base at startup using the `multi-qa-mpnet-base-dot-v1` model and ChromaDB.
+**Retrieval in our RFP pipeline**
+When a user asks a question (e.g., "What were our company's Q3 sales figures?"), there are multiple ways to retrieve relevant information. This repo retrieves from an embedded vector database, built from the knowledge base at startup using the `multi-qa-mpnet-base-dot-v1` model and ChromaDB. `collection.add` call calculates the embeddings using the model configured as embedding function while created the collection (`multi-qa-mpnet-base-dot-v1` in our case) and then inserts into ChromaDB. You need to chunk your source data for calculate embedding. In rfp rag pipeline, each question and answer is a chunk so you won't see explicit chunking.
 
 To find a match, the user's question must be embedded with the *same* model used to build the index — otherwise the vectors aren't comparable. You won't see an explicit call to do this: ChromaDB's `collection.query` method embeds the query for you internally before comparing it to the stored vectors.
 
@@ -224,6 +230,42 @@ The MCP server is a thin wrapper over the same functions the REST handlers call 
 | **Maturity** | Production-ready | Emerging (2025) |
 
 Use MCP for capabilities. Use A2A for orchestrating agents across teams or vendors.
+
+### Transport Modes and How Companies Use MCP Servers
+
+MCP supports two transports, and the choice maps to *who runs the server's code*:
+
+| | stdio (local) | Remote (HTTP / Streamable HTTP) |
+|---|---|---|
+| Where it runs | Spawned as a subprocess on the **client's** machine | Hosted on the **provider's** infrastructure |
+| Who's code executes where | Provider's code, your environment/credentials | Provider's code, provider's environment |
+| Distribution | npm/pip/Docker package you install | A URL you connect to |
+| Auth | Uses your local creds (env vars, config files) | OAuth 2.1 + PKCE (standardized Nov 2025, spec 2025-11-25) |
+| Example | `@modelcontextprotocol/server-filesystem`, local git/sqlite servers | `mcp.deepwiki.com/mcp` |
+
+**Why providers pick stdio:** most MCP servers are thin adapters over an existing API (e.g. a GitHub MCP server just calls GitHub's REST API). The real IP stays behind the API; the adapter itself is cheap to open-source, and doing so drives adoption — it's a distribution channel as much as an integration.
+
+**Why providers pick remote:** when the server's logic *is* the product — a proprietary RAG pipeline, indexed/curated data, a tuned retrieval system (DeepWiki, or this repo's `rfp_knowledge_base` if it were shared externally). Hosting it themselves keeps the logic and underlying data private; clients only see inputs/outputs.
+
+In practice, companies mix both: internal/utility servers (filesystem, git, internal DBs) run as local stdio servers close to the data they touch, while customer-facing or IP-sensitive capabilities are exposed as remote hosted servers.
+
+### Security Concerns by Transport Mode
+
+**stdio (local) — supply-chain / code-execution risk:**
+- Installing a third-party stdio server means running *their* code with *your* local privileges (filesystem, env vars, network, credentials) — equivalent to `npm install` from an untrusted package.
+- A compromised or malicious server has the same blast radius as a compromised dependency (account takeover of a maintainer, poisoned package, etc.).
+- Mitigations: pin versions, review source for OSS servers, run in containers/sandboxes (Docker, gVisor) to limit filesystem/network access, avoid handing broad credentials (e.g. scope tokens narrowly).
+
+**Remote — data-sharing / trust-boundary risk:**
+- No local code execution, but every query/context you send leaves your machine and goes to a third party — treat it like sending data to any external SaaS.
+- Requires OAuth 2.1 + PKCE (per the Nov 2025 spec) — check what scopes you're granting.
+- The *response* still flows back into the model's context, so a compromised or malicious remote server can return content designed to manipulate the agent's next actions (prompt/tool injection).
+
+**Concerns that apply to both:**
+- **Tool poisoning** — malicious instructions hidden in a tool's description, parameter schema, or return values can manipulate the model's behavior; clients should validate/sanitize server-provided data before acting on it.
+- **The "lethal trifecta"** — risk compounds when an agent has (1) access to private data, (2) exposure to untrusted content, and (3) a way to exfiltrate data (e.g. a fetch/HTTP tool). Any one MCP server combined with others can create this combination even if no single server is malicious.
+- **SSRF** — tools that fetch arbitrary URLs (e.g. a fetch server) should enforce egress allowlists rather than hitting whatever URL the model passes in.
+- **Anthropic's response so far**: OAuth 2.1/PKCE mandate for remote servers, patched prompt-injection issues in its own Git MCP server, and growing guidance toward client-side validation + sandboxing as standard practice.
 
 ---
 

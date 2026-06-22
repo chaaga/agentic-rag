@@ -2,7 +2,10 @@
   "mcpServers": {
     "rfp_knowledge_base": {
       "type": "http",
-      "url": "http://localhost:8052/mcp"
+      "url": "http://localhost:8052/mcp",
+      "headers": {
+        "Authorization": "Bearer ${RFP_MCP_TOKEN}"
+      }
     },
     "weather": {
       "type": "http",
