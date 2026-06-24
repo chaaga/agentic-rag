@@ -40,10 +40,6 @@ Issues with large context windows:
   - evicting stale information
   - dynamically retrieving just the relevant slice for each task — this is what RAG and knowledge-graph/retrieval layers do (see below)
 
-At large enough scale (e.g. an AI tool processing millions of lines of code per run), no context window — however large — can hold everything. Retrieval isn't just a cost optimization at that point; it's the only way to fit the relevant slice of a much bigger corpus into context at all.
-
-Retrieval only reduces cost if it's *selective*. Pulling the entire employee handbook into context for every question isn't retrieval — it's just moving the same large document into the prompt, with the same cost and lost-in-the-middle problems. The savings come from narrowing scope per query: chunk the handbook into small sections, embed them, and at query time fetch only the few chunks relevant to *this* question (e.g. just the parental leave section, not all 200 pages). Poorly tuned retrieval (chunks too large, top-k too high, no confidence gating) can quietly degrade back into "the whole document anyway."
-
 ### Temperature
 Temperature controls how deterministic vs. creative the model's outputs are. At temperature 0 the model always picks the highest-probability next token — fully deterministic, same output every time. At temperature 1 it samples more broadly, producing varied and creative outputs. Above 1 outputs become increasingly random and often incoherent.
 
@@ -71,8 +67,6 @@ Prompt caching (a.k.a. context caching) lets a provider reuse the model's intern
 
 ## RAG (Retrieval-Augmented Generation)
 
-### What RAG Is
-
 An LLM only "knows" what was in its training data, which is frozen at training time and doesn't include your private documents. If your knowledge base is small (depends on the model safe guess is around 200K tokens), you can just include the entire knowledge base in the prompt that you give the model with no need for RAAG or similar methods. 
 For larger knowledge bases that don't fit within the context window, RAG is the typical soultion. RAG works by preprocessing a knowledge base using the following steps:
 1. Break down the knowledge base (the "corpus" of documents) into smaller chunks of text, usually no more than a few hundred tokens.
@@ -89,7 +83,8 @@ query ──► embed ──► vector DB (top-k by similarity) ──► [reran
 The retrieval side ("R") finds relevant text; the generation side ("G") asks the LLM to answer using only that text. Implemented end-to-end in `rfp-assistant-excel/`.
 
 **Retrieval in our RFP pipeline**
-When a user asks a question (e.g., "What were our company's Q3 sales figures?"), there are multiple ways to retrieve relevant information. This repo retrieves from an embedded vector database, built from the knowledge base at startup using the `multi-qa-mpnet-base-dot-v1` model and ChromaDB. `collection.add` call calculates the embeddings using the model configured as embedding function while created the collection (`multi-qa-mpnet-base-dot-v1` in our case) and then inserts into ChromaDB. You need to chunk your source data for calculate embedding. In rfp rag pipeline, each question and answer is a chunk so you won't see explicit chunking.
+When a user asks a question (e.g., "What were our company's Q3 sales figures?"), there are multiple ways to retrieve relevant information. Examples in this repo retrieves from an embedded vector database based n the semantic similarity to the query. 
+Note: Most of the examples in this repo ingest the knowledge base at startup using the `multi-qa-mpnet-base-dot-v1` model and store them in ChromaDB `collection.add` call calculates the embeddings using the model configured as embedding function while created the collection (`multi-qa-mpnet-base-dot-v1` in our case) and then inserts into ChromaDB. You need to chunk your source data to calculate embedding. In rfp rag pipeline, each question and answer is a chunk so you won't see explicit chunking.
 
 To find a match, the user's question must be embedded with the *same* model used to build the index — otherwise the vectors aren't comparable. You won't see an explicit call to do this: ChromaDB's `collection.query` method embeds the query for you internally before comparing it to the stored vectors.
 
@@ -101,7 +96,59 @@ Stage 1 provides **recall**: cheaply narrow thousands of documents down to a han
 Adding the retrieved content from retrieval stage to user prompt is augmentation.  
 
 **Generation**
-The LLM receives a giant prompt that basically says: "Based on these specific documents, answer the user's question." The model reads the context using its attention layers and generates an answer grounded in that text — though, as noted below, "grounded" isn't the same as "guaranteed correct."
+The LLM receives a giant prompt that basically says: "Based on these specific documents, answer the user's question." The model generates an answer grounded in that text. Adding more chunks into the context window increases the chances that you include the relevant information. However, more information can be distracting for models so there's a limit to this. 
+
+### Chunking
+
+Chunking is splitting a document into smaller pieces *before* calculate embedding. The embedding model has no opinion on chunk size or overlap; it just embeds whatever string it's handed. 
+
+**Chunk size trade-off:**
+- Too large → dilutes the chunk's embedding (mixes multiple topics into one vector, hurting retrieval precision) and risks exceeding the embedding model's input limit (silent truncation).
+- Too small → loses surrounding context, so the chunk reads ambiguously in isolation (e.g. `return self.cache[key]` means nothing without the function it came from).
+
+**Overlap:** repeating a small amount of text (e.g. the last 50 tokens) at the start of the next chunk, so information straddling a chunk boundary isn't lost entirely to one side.
+
+**Common chunking strategies:**
+- **Fixed-size character/token splitting** — simplest, ignores document structure. What `guide.ipynb`'s pre-chunked dataset uses (per its own description, "a basic character splitting mechanism").
+- **Recursive splitting** — try paragraph/sentence boundaries first, fall back to raw character splitting only if a section is still too large (e.g. LangChain's `RecursiveCharacterTextSplitter`).
+- **Structure-aware splitting** — chunk along natural document boundaries (markdown headers, function/class definitions, Q&A pairs) so each chunk is a coherent unit. `rfp-assistant-excel/` does this implicitly: each question-answer pair is one chunk, so there's no explicit splitting step at all.
+
+**Contextual Retrieval — improving chunk quality without changing boundaries:** instead of embedding a chunk alone, prepend a short LLM-generated summary that situates it within its source document (e.g. "this chunk defines the `DiffExecutor` struct used to compare primary vs. secondary executor output") before embedding. This doesn't move chunk boundaries — it enriches what gets embedded, directly addressing the "chunk lacks context in isolation" failure mode of small chunks. See `guide.ipynb`'s `ContextualVectorDB`, which reduced retrieval failures by ~30-40% over naive chunking on its evaluation set.
+
+### Vector Embeddings and Vector Databases
+
+**Vector embedding** (in the RAG sense) is a list of numbers that represents the *meaning* of a chunk of text — e.g. `[0.12, -0.45, 0.78, ...]`. Chunks with similar meaning end up as numbers that are close together; unrelated chunks end up far apart. This is a different (though related) idea from the per-token embedding table in the *Embeddings, Weights, and Parameters* section above — that one maps individual tokens to vectors inside the model; this one maps a whole chunk/sentence/document to a single vector, produced by a separate embedding model (e.g. Voyage, OpenAI, Cohere) built specifically for search.
+
+**Dimensions** — each number in that list is one dimension. A model that outputs 768 numbers per chunk is "768-dimensional." Think of dimensions as coordinates: 2 numbers (x, y) can only place a point on a flat map, but 768 numbers place a point in a much richer space with far more room to capture nuance about what the text means.
+
+**How the number of dimensions affects result quality:**
+- **More dimensions → more room to capture nuance.** A higher-dimensional model can represent finer distinctions — e.g. telling apart "bank" (financial institution) from "bank" (of a river), or separating two similar-sounding legal clauses that a smaller model might blur into "basically the same."
+- **But bigger isn't free, and isn't always better.** More dimensions means bigger vectors to store (more disk/memory per chunk) and slower similarity comparisons at search time. Past a certain point you also hit diminishing returns: if the model wasn't trained well enough to put real information into all those extra numbers, you pay the storage/speed cost without a matching quality gain — the same size-vs-training-quality trade-off as the "model size vs. dataset" point above (more "slots" only help if there's enough signal to fill them with).
+- **In this repo:** `multi-qa-mpnet-base-dot-v1` (used in `rfp-assistant-excel/`) outputs 768 dimensions; Voyage's `voyage-2` (used in `guide.ipynb`) outputs 1024. Going from a few hundred to ~1000 dimensions tends to noticeably improve retrieval; going from 1000 to a few thousand usually helps much less while still costing more to store and search.
+
+**Vector database** — a database built around one core operation: "given this query vector, find the K stored vectors most similar to it" (nearest-neighbor search), rather than the exact-match/range queries a normal database handles. Similarity is typically cosine similarity or dot product — you've already seen this directly in `guide.ipynb`'s `VectorDB.search()`:
+```python
+similarities = np.dot(self.embeddings, query_embedding)
+top_indices = np.argsort(similarities)[::-1][:k]
+```
+This scores every stored chunk against the query and keeps the top-k highest. That's fine for a few hundred/thousand vectors (as in `guide.ipynb`'s in-memory, pickle-based `VectorDB`), but comparing the query against *every single* stored vector ("brute-force search") gets slow once you have millions of chunks. Real vector databases (ChromaDB — used in `rfp-assistant-excel/` — plus Pinecone, Weaviate, FAISS, pgvector) solve this with an index (commonly an algorithm called HNSW) that finds near-matches quickly without checking every vector, trading a small amount of accuracy for a large amount of speed.
+
+### How Similarity Search Works
+Now, we have calculated the vectors for each chunk in the document or knowledge base and stored in the vector database and have also calculated the vector embeddding of the query, we need to find the text similar to the query from the knowledge base. Similarity search is the process of finding items in a database that are most similar to a query item, rather than looking for exact matches. In traditional databases, you search for exact words or numbers (e.g., WHERE id = 5). In AI and vector databases, similarity search compares the meaning or features of data. Similarity search relies on converting complex data into math.
+```
+[ Text / Image / Audio ] ───( Embedding Model )───> [ Vector: [0.15, -0.43, 0.88...] ]
+```
+- **Embedding:** An AI model turns data (text, images, audio) into a list of numbers called a vector.
+- **Geometric Space:** These numbers represent coordinates. Items with similar meanings are placed close together in this mathematical space.
+- **Distance Calculation:** The database measures the physical or angular distance between your query vector and the stored vectors. The closest ones are your results. Databases use specific mathematical formulas to calculate "closeness":
+    - **Cosine Similarity:** Measures the angle between two vectors. It focuses on directional alignment rather than length. It is ideal for text search because document length does not skew the results.
+    - **Euclidean Distance (L2):** Measures the straight-line distance between two points. It is highly sensitive to the magnitude of the numbers. It is best used when data size is strictly uniform.
+    - **Dot Product:** Multiplies corresponding vector values and adds them up. It is incredibly fast and works best when your vectors are already normalized (scaled to a length of 1).
+
+**Exact vs. Approximate Search**
+As datasets grow to millions of vectors, comparing your query to every single item becomes too slow. Databases choose between two approaches:
+k-NN (k-Nearest Neighbors): Compares the query to every single vector. It is 100% accurate but highly inefficient for large datasets.
+ANN (Approximate Nearest Neighbors): Uses clever shortcuts, like grouping similar vectors into clusters or building a web-like graph (e.g., HNSW). It is ultra-fast (milliseconds) but introduces a tiny chance of missing the absolute perfect match.
 
 ### Score Thresholding / Gating (what to pass to model)
 
